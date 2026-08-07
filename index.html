@@ -590,7 +590,7 @@
         // Interest is only charged on loans taken strictly BEFORE the currently selected month.
         const tIndex = monthsList.indexOf(t.month);
         const sIndex = monthsList.indexOf(selectedMonth);
-        if (tIndex !== -1 && sIndex !== -1 && tIndex < sIndex) {
+        if (tIndex !== -1 && sIndex !== -1 && tIndex > sIndex) {
           if (isLoan) interestBearingBalanceMap[t.member] = (interestBearingBalanceMap[t.member] || 0) + Number(t.amount);
           if (isRepayment) interestBearingBalanceMap[t.member] = (interestBearingBalanceMap[t.member] || 0) - Number(t.amount);
         }
@@ -620,17 +620,21 @@
 
       // --- COMBINED ALL PENDING & PAID LISTS ---
       const monthlyReportList = members.map(m => {
-        const depositTx = transactions.find(t => t.month === selectedMonth && t.member === m.name && t.type === 'Deposit');
-        const isSavingsPending = !depositTx || depositTx.status !== 'Cleared';
-        const savingsDue = isSavingsPending ? defaultQuota : 0;
+        const depositTxs = transactions.filter(t => t.month === selectedMonth && t.member === m.name && t.type === 'Deposit' && t.status === 'Cleared');
+        const paidSavings = depositTxs.reduce((sum, t) => sum + Number(t.amount), 0);
+        const isSavingsPending = paidSavings < defaultQuota;
+        const savingsDue = Math.max(0, defaultQuota - paidSavings);
         
-        const interestTx = transactions.find(t => t.month === selectedMonth && t.member === m.name && t.type === 'Interest Payment');
-        const hasPaidInterest = !!interestTx;
+        const interestTxs = transactions.filter(t => t.month === selectedMonth && t.member === m.name && t.type === 'Interest Payment' && t.status === 'Cleared');
+        const paidInterest = interestTxs.reduce((sum, t) => sum + Number(t.amount), 0);
         
         const debtorInfo = debtorsList.find(d => d.name === m.name);
         const loanPrincipalDue = debtorInfo ? debtorInfo.balance : 0;
+        
         const interestBearingBalance = interestBearingBalanceMap[m.name] || 0;
-        const monthlyInterestDue = (interestBearingBalance > 0 && !hasPaidInterest) ? interestBearingBalance * (interestRate / 100) : 0;
+        const expectedMonthlyInterestForMember = (interestBearingBalance > 0) ? interestBearingBalance * (interestRate / 100) : 0;
+        const monthlyInterestDue = Math.max(0, expectedMonthlyInterestForMember - paidInterest);
+        const hasPaidInterest = monthlyInterestDue === 0 && expectedMonthlyInterestForMember > 0;
 
         const penaltyDue = penaltyMap[m.name] || 0;
 
@@ -638,8 +642,6 @@
         const totalDebtOwed = loanPrincipalDue + savingsDue + monthlyInterestDue + penaltyDue;
         const totalPendingAmount = monthlyDue;
         
-        const paidSavings = (!isSavingsPending && depositTx) ? Number(depositTx.amount) : 0;
-        const paidInterest = interestTx ? Number(interestTx.amount) : 0;
         const principalTxs = transactions.filter(t => t.month === selectedMonth && t.member === m.name && (t.type === 'Principal Repayment' || t.type === 'Repayment'));
         const paidPrincipal = principalTxs.reduce((s, t) => s + Number(t.amount), 0);
         
@@ -1610,18 +1612,22 @@
                         </thead>
                         <tbody className="divide-y divide-slate-500/20">
                           {members.map(m => {
-                            const tx = transactions.find(t => t.month === selectedMonth && t.member === m.name && t.type === 'Deposit');
-                            const isPaid = tx && tx.status === 'Cleared';
-                            const savingsAmount = tx ? Number(tx.amount) : defaultQuota;
-                            const savingsDue = isPaid ? 0 : savingsAmount;
+                            const depositTxs = transactions.filter(t => t.month === selectedMonth && t.member === m.name && t.type === 'Deposit' && t.status === 'Cleared');
+                            const paidSavings = depositTxs.reduce((sum, t) => sum + Number(t.amount), 0);
+                            const isPaid = paidSavings >= defaultQuota;
+                            const savingsDue = Math.max(0, defaultQuota - paidSavings);
 
                             const debtorInfo = debtorsList.find(d => d.name === m.name);
                             const loanPrincipal = debtorInfo ? debtorInfo.balance : 0;
 
-                            const interestTx = transactions.find(t => t.month === selectedMonth && t.member === m.name && t.type === 'Interest Payment');
-                            const hasPaidInterest = !!interestTx;
+                            const interestTxs = transactions.filter(t => t.month === selectedMonth && t.member === m.name && t.type === 'Interest Payment' && t.status === 'Cleared');
+                            const paidInterest = interestTxs.reduce((sum, t) => sum + Number(t.amount), 0);
+                            
                             const interestBearingBalance = interestBearingBalanceMap[m.name] || 0;
-                            const monthlyInterestDue = (interestBearingBalance > 0 && !hasPaidInterest) ? interestBearingBalance * (interestRate / 100) : 0;
+                            const expectedMonthlyInterestForMember = (interestBearingBalance > 0) ? interestBearingBalance * (interestRate / 100) : 0;
+                            const monthlyInterestDue = Math.max(0, expectedMonthlyInterestForMember - paidInterest);
+                            const hasPaidInterest = monthlyInterestDue === 0 && expectedMonthlyInterestForMember > 0;
+                            const savingsAmount = defaultQuota;
 
                             const penaltyDue = penaltyMap[m.name] || 0;
                             const monthlyDue = savingsDue + monthlyInterestDue + penaltyDue;
