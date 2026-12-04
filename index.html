@@ -17,8 +17,9 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 
-  <!-- Firebase App & Realtime Database SDKs -->
+  <!-- Firebase App, Auth & Realtime Database SDKs -->
   <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
 
   <!-- PWA Mobile Web App Support -->
@@ -2500,7 +2501,8 @@
     }
 
     function formatINR(num, decimals = 2) {
-      const val = Math.round((Number(num || 0) + Number.EPSILON) * 100) / 100;
+      const raw = Math.round((Number(num || 0) + Number.EPSILON) * 100) / 100;
+      const val = Math.abs(raw) < 0.005 ? 0 : raw;
       return `₹${val.toLocaleString('en-IN', {
         minimumFractionDigits: decimals === 0 ? 0 : (Number.isInteger(val) ? 0 : decimals),
         maximumFractionDigits: 2
@@ -2508,7 +2510,8 @@
     }
 
     function roundMoney(num) {
-      return Math.round((Number(num || 0) + Number.EPSILON) * 100) / 100;
+      const raw = Math.round((Number(num || 0) + Number.EPSILON) * 100) / 100;
+      return Math.abs(raw) < 0.005 ? 0 : raw;
     }
 
     // --- RFC-4180 CSV PARSER & SERIALIZER ---
@@ -2593,6 +2596,22 @@
       const txMonths = cleanTransactions.map(t => t.month).filter(Boolean);
       const cleanMonths = sortMonthsDesc([...(rawMonths || []), ...txMonths]);
       return { members: cleanMembers, transactions: cleanTransactions, monthsList: cleanMonths };
+    }
+
+    function isPlaceholderPhone(phone) {
+      const digits = String(phone || '').replace(/\D/g, '');
+      if (digits.length < 10) return true;
+      return /^(91)?98765432\d{2}$/.test(digits);
+    }
+
+    function buildWhatsAppUrl(phone, msg) {
+      const encoded = encodeURIComponent(msg);
+      if (isPlaceholderPhone(phone)) {
+        return `https://wa.me/?text=${encoded}`;
+      }
+      let digits = String(phone).replace(/\D/g, '');
+      if (digits.length === 10) digits = `91${digits}`;
+      return `https://wa.me/${digits}?text=${encoded}`;
     }
 
     function getSponsorStatus(member, referenceDateStr) {
@@ -2698,6 +2717,55 @@
         }
       });
 
+      // Carry-forward unpaid interest from all chronological months strictly BEFORE targetMonth
+      const priorMonthsAsc = Array.from(new Set(
+        beforeTxs.map(t => t.month).filter(Boolean)
+      )).sort((a, b) => monthToSortValue(a) - monthToSortValue(b));
+
+      const priorExpectedInterestMap = {};
+      priorMonthsAsc.forEach(pm => {
+        const pmVal = monthToSortValue(pm);
+        const balBeforePm = {};
+        beforeTxs.forEach(t => {
+          if (monthToSortValue(t.month) < pmVal) {
+            if (t.type === 'Loan') balBeforePm[t.member] = roundMoney((balBeforePm[t.member] || 0) + Number(t.amount || 0));
+            if (t.type === 'Principal Repayment' || t.type === 'Repayment') {
+              balBeforePm[t.member] = roundMoney((balBeforePm[t.member] || 0) - Number(t.amount || 0));
+            }
+          }
+        });
+        Object.entries(balBeforePm).forEach(([mName, bal]) => {
+          if (bal > 0) {
+            priorExpectedInterestMap[mName] = roundMoney((priorExpectedInterestMap[mName] || 0) + roundMoney(bal * (interestRate / 100)));
+          }
+        });
+      });
+
+      const priorPaidInterestMap = {};
+      beforeTxs.forEach(t => {
+        if (t.type === 'Interest Payment' && t.status === 'Cleared') {
+          priorPaidInterestMap[t.member] = roundMoney((priorPaidInterestMap[t.member] || 0) + Number(t.amount || 0));
+        }
+      });
+
+      // Guarantor & Sponsor Exposure Maps
+      const guarantorExposureMap = {};
+      debtorsList.forEach(d => {
+        (d.guarantors || []).forEach(g => {
+          if (!guarantorExposureMap[g]) guarantorExposureMap[g] = [];
+          guarantorExposureMap[g].push({ borrower: d.name, balance: d.balance });
+        });
+      });
+
+      const sponsoredMembersMap = {};
+      allMembers.forEach(m => {
+        const sp = getSponsorStatus(m);
+        if (sp.isActive && sp.sponsor) {
+          if (!sponsoredMembersMap[sp.sponsor]) sponsoredMembersMap[sp.sponsor] = [];
+          sponsoredMembersMap[sp.sponsor].push({ name: m.name, untilDate: sp.untilDate, monthsRemaining: sp.monthsRemaining });
+        }
+      });
+
       let paidSavingsMemberCount = 0;
       const monthlyReportList = allMembers.map(m => {
         const depositTxs = monthTxs.filter(t => t.member === m.name && t.type === 'Deposit' && t.status === 'Cleared');
@@ -2714,8 +2782,10 @@
 
         const interestBearingBalance = Math.max(0, interestBearingBalanceMap[m.name] || 0);
         const expectedMonthlyInterestForMember = roundMoney(interestBearingBalance * (interestRate / 100));
-        const monthlyInterestDue = roundMoney(Math.max(0, expectedMonthlyInterestForMember - paidInterest));
-        const hasPaidInterest = monthlyInterestDue === 0 && expectedMonthlyInterestForMember > 0;
+        const priorInterestOverdue = roundMoney(Math.max(0, (priorExpectedInterestMap[m.name] || 0) - (priorPaidInterestMap[m.name] || 0)));
+        const totalInterestExpected = roundMoney(expectedMonthlyInterestForMember + priorInterestOverdue);
+        const monthlyInterestDue = roundMoney(Math.max(0, totalInterestExpected - paidInterest));
+        const hasPaidInterest = monthlyInterestDue === 0 && totalInterestExpected > 0;
 
         const penaltyDue = penaltyMap[m.name] || 0;
         const monthlyDue = roundMoney(savingsDue + monthlyInterestDue + penaltyDue);
@@ -2739,6 +2809,7 @@
           loanPrincipalDue,
           interestBearingBalance,
           expectedMonthlyInterestForMember,
+          priorInterestOverdue,
           monthlyInterestDue,
           hasPaidInterest,
           penaltyDue,
@@ -2780,6 +2851,8 @@
         interestBearingBalanceMap,
         totalInterestBearingBalance,
         expectedInterest,
+        guarantorExposureMap,
+        sponsoredMembersMap,
         monthlyReportList
       };
     }
@@ -2793,8 +2866,9 @@
       }, [theme]);
       const toggleTheme = () => setTheme(prev => prev === 'dark' ? 'light' : 'dark');
 
-      // CHINTU Admin Lock
+      // CHINTU Admin Lock & Optional Firebase Auth
       const [isAdmin, setIsAdmin] = useState(false);
+      const [fbAuthUser, setFbAuthUser] = useState(null);
       const [adminPin, setAdminPin] = useState(() => localStorage.getItem('pre_fin_pin') || '1234');
       const [isPinModalOpen, setIsPinModalOpen] = useState(false);
 
@@ -2806,7 +2880,29 @@
           alert('Incorrect PIN! Only CHINTU (President) has Edit Access.');
         }
       };
-      const handleLogoutAdmin = () => setIsAdmin(false);
+
+      const handleLoginFirebaseAdmin = async (email, password) => {
+        if (!window.firebase || !window.firebase.auth) {
+          alert('Firebase Auth SDK not loaded. Check your internet connection.');
+          return;
+        }
+        try {
+          const cred = await window.firebase.auth().signInWithEmailAndPassword(email.trim(), password);
+          setFbAuthUser(cred.user);
+          setIsAdmin(true);
+          setIsPinModalOpen(false);
+        } catch (err) {
+          alert('Firebase Sign-In Failed: ' + (err.message || 'Invalid credentials'));
+        }
+      };
+
+      const handleLogoutAdmin = () => {
+        setIsAdmin(false);
+        if (fbAuthUser && window.firebase && window.firebase.auth) {
+          window.firebase.auth().signOut().catch(() => {});
+          setFbAuthUser(null);
+        }
+      };
       const handleChangePin = () => {
         if (!isAdmin) return;
         const newPin = prompt('Enter New Admin Security PIN for CHINTU (min 4 chars):');
@@ -2892,6 +2988,9 @@
       const [isRequestModalOpen, setIsRequestModalOpen] = useState(false);
       const [isFirebaseModalOpen, setIsFirebaseModalOpen] = useState(false);
       const [isFirebaseConnected, setIsFirebaseConnected] = useState(false);
+      const [lastCloudSyncTime, setLastCloudSyncTime] = useState('');
+      const [cloudError, setCloudError] = useState('');
+      const [actualBankInput, setActualBankInput] = useState('');
       const firebaseDbRef = React.useRef(null);
 
       const [auditLogs, setAuditLogs] = useState(() => {
@@ -2943,11 +3042,22 @@
             const db = window.firebase.database();
             const ref = db.ref('pre_finance_shared_data');
             firebaseDbRef.current = ref;
-            setIsFirebaseConnected(true);
+
+            if (window.firebase.auth) {
+              window.firebase.auth().onAuthStateChanged((user) => {
+                setFbAuthUser(user || null);
+                if (user) setIsAdmin(true);
+              });
+            }
 
             const toArr = (v) => Array.isArray(v) ? v : (v && typeof v === 'object' ? Object.values(v) : []);
 
+            db.ref('.info/connected').on('value', (connSnap) => {
+              setIsFirebaseConnected(!!connSnap.val());
+            });
+
             ref.on('value', (snapshot) => {
+              setCloudError('');
               const val = snapshot.val();
               if (val && val.transactions) {
                 const norm = normalizeAppData(
@@ -2960,6 +3070,11 @@
                 setMonthsList(norm.monthsList);
                 if (val.pendingRequests) setPendingRequests(toArr(val.pendingRequests));
                 if (val.auditLogs) setAuditLogs(toArr(val.auditLogs));
+                if (val.lastUpdated) {
+                  try {
+                    setLastCloudSyncTime(new Date(val.lastUpdated).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }));
+                  } catch (e) {}
+                }
                 if (val.settings) {
                   if (val.settings.interestRate !== undefined) setInterestRate(Number(val.settings.interestRate));
                   if (val.settings.defaultQuota !== undefined) setDefaultQuota(Number(val.settings.defaultQuota));
@@ -2976,11 +3091,18 @@
                   auditLogs,
                   settings: { interestRate, defaultQuota, sponsorMonthsDefault, membershipFeeDefault },
                   lastUpdated: new Date().toISOString()
+                }).catch((err) => {
+                  setCloudError(err && err.message ? err.message : 'Firebase write failed');
                 });
               }
+            }, (err) => {
+              console.warn('Firebase read error:', err);
+              setCloudError(err && err.message ? err.message : 'Firebase read permission denied');
+              setIsFirebaseConnected(false);
             });
           } catch (e) {
             console.warn('Firebase error:', e);
+            setCloudError(e && e.message ? e.message : 'Firebase init failed');
             setIsFirebaseConnected(false);
           }
         }
@@ -3001,9 +3123,32 @@
               auditLogs: dataToSync.auditLogs || (latestLogs.length ? latestLogs : auditLogs),
               settings: dataToSync.settings || { interestRate, defaultQuota, sponsorMonthsDefault, membershipFeeDefault },
               lastUpdated: new Date().toISOString()
+            }).then(() => {
+              setCloudError('');
+              setLastCloudSyncTime(new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }));
+            }).catch((err) => {
+              const msg = err && err.message ? err.message : 'Cloud save failed';
+              setCloudError(msg);
+              alert('⚠️ Firebase Cloud Save Failed: ' + msg + '\n\nCheck Firebase Console → Realtime Database → Rules.');
             });
           } catch (e) {}
         }
+      };
+
+      const updateSettingAndSync = (key, numVal) => {
+        const val = Number(numVal) || 0;
+        const nextSettings = {
+          interestRate,
+          defaultQuota,
+          sponsorMonthsDefault,
+          membershipFeeDefault,
+          [key]: val
+        };
+        if (key === 'interestRate') setInterestRate(val);
+        if (key === 'defaultQuota') setDefaultQuota(val);
+        if (key === 'sponsorMonthsDefault') setSponsorMonthsDefault(val);
+        if (key === 'membershipFeeDefault') setMembershipFeeDefault(val);
+        syncToCloud({ settings: nextSettings });
       };
 
       const logAdminAction = (action, details) => {
@@ -3202,12 +3347,26 @@
       };
 
       const handleSaveOrUpdateTx = (txPayload) => {
-        if (!checkAdminAccess()) return;
+        if (!checkAdminAccess()) return false;
         // Ensure Expense is always stored positive (no minus sign needed)
         const cleanAmount = txPayload.type === 'Expense'
           ? Math.abs(Number(txPayload.amount || 0))
           : Number(txPayload.amount || 0);
         const finalTx = { ...txPayload, amount: cleanAmount };
+
+        // Cash guardrail for Loan disbursements exceeding Available Bank Cash
+        if (finalTx.type === 'Loan') {
+          const prevLoanAmt = editingTx && editingTx.type === 'Loan' ? Number(editingTx.amount || 0) : 0;
+          const netOutflow = cleanAmount - prevLoanAmt;
+          if (netOutflow > allTimeMetrics.cumBankBalance) {
+            const ok = confirm(
+              `⚠️ Loan Cash Guardrail Warning:\n\n`
+              + `This loan (${formatINR(cleanAmount)}) exceeds Available Bank Cash (${formatINR(allTimeMetrics.cumBankBalance)}).\n\n`
+              + `Do you still want to record this loan?`
+            );
+            if (!ok) return false;
+          }
+        }
 
         let updatedTxs;
         if (editingTx) {
@@ -3221,6 +3380,7 @@
         setTransactions(updatedTxs);
         setMonthsList(updatedMonths);
         syncToCloud({ transactions: updatedTxs, monthsList: updatedMonths });
+        return true;
       };
 
       const handleDeleteTx = (id) => {
@@ -3879,11 +4039,74 @@
           + `\nPlease arrange payment at your earliest convenience. Thank you!`;
       };
 
+      const buildLoanRepaymentLines = (lang) => {
+        const loanBorrowers = monthlyReportList
+          .filter(item => item.loanPrincipalDue > 0 || item.monthlyInterestDue > 0)
+          .sort((a, b) => (b.loanPrincipalDue + b.monthlyInterestDue) - (a.loanPrincipalDue + a.monthlyInterestDue));
+
+        const totalPrincipal = roundMoney(loanBorrowers.reduce((s, item) => s + item.loanPrincipalDue, 0));
+        const totalIntDue = roundMoney(loanBorrowers.reduce((s, item) => s + item.monthlyInterestDue, 0));
+        const totalLoanPlusInt = roundMoney(totalPrincipal + totalIntDue);
+        const totalWithSavings = roundMoney(loanBorrowers.reduce((s, item) => s + item.totalDebtOwed, 0));
+
+        if (loanBorrowers.length === 0) {
+          const noneMsg = lang === 'te' ? '✅ పెండింగ్ లోన్లు లేవు.' : (lang === 'hi' ? '✅ कोई बकाया लोन नहीं है।' : '✅ No pending loans.');
+          return { linesText: noneMsg, totalPrincipal, totalIntDue, totalLoanPlusInt, totalWithSavings };
+        }
+
+        const linesText = loanBorrowers.map((item, idx) => {
+          const loanDue = roundMoney(item.loanPrincipalDue + item.monthlyInterestDue);
+          if (lang === 'te') {
+            return `${idx + 1}. *${item.member.name}*: లోన్ ${formatINR(item.loanPrincipalDue, 0)} + వడ్డీ ${formatINR(item.monthlyInterestDue)} = *${formatINR(loanDue)}*`
+              + (item.savingsDue > 0 ? ` (+ పొదుపు ${formatINR(item.savingsDue, 0)} = మొత్తం ${formatINR(item.totalDebtOwed)})` : '');
+          }
+          if (lang === 'hi') {
+            return `${idx + 1}. *${item.member.name}*: लोन ${formatINR(item.loanPrincipalDue, 0)} + ब्याज ${formatINR(item.monthlyInterestDue)} = *${formatINR(loanDue)}*`
+              + (item.savingsDue > 0 ? ` (+ बचत ${formatINR(item.savingsDue, 0)} = कुल ${formatINR(item.totalDebtOwed)})` : '');
+          }
+          return `${idx + 1}. *${item.member.name}*: Loan ${formatINR(item.loanPrincipalDue, 0)} + Int ${formatINR(item.monthlyInterestDue)} = *${formatINR(loanDue)}*`
+            + (item.savingsDue > 0 ? ` (+ Sav ${formatINR(item.savingsDue, 0)} = Total ${formatINR(item.totalDebtOwed)})` : '');
+        }).join('\n');
+
+        return { linesText, totalPrincipal, totalIntDue, totalLoanPlusInt, totalWithSavings };
+      };
+
+      const handleSendLoanRepaymentsWhatsApp = () => {
+        const { linesText, totalPrincipal, totalIntDue, totalLoanPlusInt, totalWithSavings } = buildLoanRepaymentLines(waLanguage);
+        let msg = '';
+        if (waLanguage === 'te') {
+          msg = `*PRE FINANCE - లోన్ రీపేమెంట్ & బాకీ లిస్ట్ (${selectedMonth})*\n📅 తేదీ: ${new Date().toLocaleDateString('en-IN')}\n\n`
+            + `${linesText}\n\n------------------------------------\n`
+            + `🏦 *మొత్తం లోన్ ప్రిన్సిపల్:* ${formatINR(totalPrincipal, 0)}\n`
+            + `📈 *మొత్తం వడ్డీ బాకీ:* ${formatINR(totalIntDue)}\n`
+            + `🔴 *మొత్తం లోన్ రీపేమెంట్ బాకీ:* ${formatINR(totalLoanPlusInt)}\n`
+            + (totalWithSavings > totalLoanPlusInt ? `🏛️ *పెండింగ్ పొదుపుతో మొత్తం:* ${formatINR(totalWithSavings)}\n` : '')
+            + `\nదయచేసి సకాలంలో చెల్లించగలరు. ధన్యవాదాలు!`;
+        } else if (waLanguage === 'hi') {
+          msg = `*PRE FINANCE - लोन रीपेमेंट और बकाया लिस्ट (${selectedMonth})*\n📅 तिथि: ${new Date().toLocaleDateString('en-IN')}\n\n`
+            + `${linesText}\n\n------------------------------------\n`
+            + `🏦 *कुल लोन मूलधन:* ${formatINR(totalPrincipal, 0)}\n`
+            + `📈 *कुल ब्याज बकाया:* ${formatINR(totalIntDue)}\n`
+            + `🔴 *कुल लोन रीपेमेंट बकाया:* ${formatINR(totalLoanPlusInt)}\n`
+            + (totalWithSavings > totalLoanPlusInt ? `🏛️ *बकाया बचत सहित कुल:* ${formatINR(totalWithSavings)}\n` : '')
+            + `\nकृपया समय पर भुगतान करें। धन्यवाद!`;
+        } else {
+          msg = `*PRE FINANCE - LOAN REPAYMENTS LIST (${selectedMonth})*\n📅 Date: ${new Date().toLocaleDateString('en-IN')}\n\n`
+            + `${linesText}\n\n------------------------------------\n`
+            + `🏦 *Total Loan Principal:* ${formatINR(totalPrincipal, 0)}\n`
+            + `📈 *Total Interest Due:* ${formatINR(totalIntDue)}\n`
+            + `🔴 *TOTAL LOAN REPAYMENT DUE:* ${formatINR(totalLoanPlusInt)}\n`
+            + (totalWithSavings > totalLoanPlusInt ? `🏛️ *Total With Pending Savings:* ${formatINR(totalWithSavings)}\n` : '')
+            + `\nPlease arrange repayment on time. Thank you!`;
+        }
+        window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
+      };
+
       const handleSendMasterWhatsApp = () => {
-        const grandTotalPaid = allPaidMembersList.reduce((s, item) => s + item.totalPaidThisMonth, 0);
+        const grandTotalPaid = roundMoney(monthlyReportList.reduce((s, item) => s + item.totalPaidThisMonth, 0));
         const savingsPaidNames = monthlyReportList.filter(item => item.savingsDue === 0).map(m => m.member.name).join(', ') || '-';
         const savingsUnpaidNames = monthlyReportList.filter(item => item.savingsDue > 0).map(m => m.member.name).join(', ') || '-';
-        const loanUnpaidNames = monthlyReportList.filter(item => item.monthlyInterestDue > 0).map(m => m.member.name).join(', ') || '-';
+        const { linesText, totalPrincipal, totalIntDue, totalLoanPlusInt } = buildLoanRepaymentLines(waLanguage);
 
         let msg = '';
         if (waLanguage === 'te') {
@@ -3892,24 +4115,33 @@
             + `💸 *మొత్తం రన్నింగ్ లోన్స్:* ${formatINR(selectedMetrics.cumActiveLoans)}\n`
             + `🧾 *టీమ్ / ఫైనాన్స్ ఖర్చులు:* ${formatINR(selectedMetrics.cumExpenses)}\n\n`
             + `--- 💰 నెలవారీ పొదుపు ---\n✅ *చెల్లించిన వారు:* ${savingsPaidNames}\n❌ *పెండింగ్:* ${savingsUnpaidNames}\n\n`
-            + `--- 📉 లోన్ వడ్డీ ---\n❌ *పెండింగ్:* ${loanUnpaidNames}\n\n`
-            + `🔴 *మొత్తం రావాల్సినవి:* ${formatINR(grandTotalMonthlyDue)}\n🟢 *మొత్తం వసూలైనవి:* ${formatINR(grandTotalPaid)}\n\nధన్యవాదాలు!`;
+            + `--- 📉 లోన్ & వడ్డీ రీపేమెంట్ లిస్ట్ ---\n${linesText}\n`
+            + `📌 *లోన్ + వడ్డీ బాకీ:* ${formatINR(totalLoanPlusInt)} (ప్రిన్సిపల్ ${formatINR(totalPrincipal, 0)} + వడ్డీ ${formatINR(totalIntDue)})\n\n`
+            + `🔴 *ఈ నెల రావాల్సినవి (పొదుపు + వడ్డీ):* ${formatINR(grandTotalMonthlyDue)}\n`
+            + `🏛️ *మొత్తం గ్రూప్ బాకీ (లోన్లతో సహా):* ${formatINR(grandTotalDebtOwed)}\n`
+            + `🟢 *ఈ నెల వసూలైనవి:* ${formatINR(grandTotalPaid)}\n\nధన్యవాదాలు!`;
         } else if (waLanguage === 'hi') {
           msg = `*PRE FINANCE - ग्रुप रिपोर्ट (${selectedMonth})*\n📅 तिथि: ${new Date().toLocaleDateString('en-IN')}\n\n`
             + `🏦 *बैंक बैलेंस:* ${formatINR(selectedMetrics.cumBankBalance)}\n`
             + `💸 *कुल एक्टिव लोन:* ${formatINR(selectedMetrics.cumActiveLoans)}\n`
             + `🧾 *टीम / फाइनेंस खर्च:* ${formatINR(selectedMetrics.cumExpenses)}\n\n`
             + `--- 💰 मासिक बचत ---\n✅ *जमा किया:* ${savingsPaidNames}\n❌ *बाकी है:* ${savingsUnpaidNames}\n\n`
-            + `--- 📉 लोन ब्याज ---\n❌ *बाकी है:* ${loanUnpaidNames}\n\n`
-            + `🔴 *कुल बकाया:* ${formatINR(grandTotalMonthlyDue)}\n🟢 *कुल जमा:* ${formatINR(grandTotalPaid)}\n\nधन्यवाद!`;
+            + `--- 📉 लोन और ब्याज लिस्ट ---\n${linesText}\n`
+            + `📌 *लोन + ब्याज बकाया:* ${formatINR(totalLoanPlusInt)} (मूलधन ${formatINR(totalPrincipal, 0)} + ब्याज ${formatINR(totalIntDue)})\n\n`
+            + `🔴 *इस महीने देय (बचत + ब्याज):* ${formatINR(grandTotalMonthlyDue)}\n`
+            + `🏛️ *कुल ग्रुप बकाया (लोन सहित):* ${formatINR(grandTotalDebtOwed)}\n`
+            + `🟢 *इस महीने कुल जमा:* ${formatINR(grandTotalPaid)}\n\nधन्यवाद!`;
         } else {
           msg = `*PRE FINANCE - MASTER REPORT (${selectedMonth})*\n📅 Date: ${new Date().toLocaleDateString('en-IN')}\n\n`
             + `🏦 *Available Bank Cash:* ${formatINR(selectedMetrics.cumBankBalance)}\n`
             + `💸 *Total Active Loans:* ${formatINR(selectedMetrics.cumActiveLoans)}\n`
             + `🧾 *Team / Finance Expenses:* ${formatINR(selectedMetrics.cumExpenses)}\n\n`
             + `--- 💰 SAVINGS DEPOSITS ---\n✅ *Paid:* ${savingsPaidNames}\n❌ *Unpaid:* ${savingsUnpaidNames}\n\n`
-            + `--- 📉 LOAN INTEREST ---\n❌ *Unpaid:* ${loanUnpaidNames}\n\n`
-            + `🔴 *TOTAL PENDING DUES:* ${formatINR(grandTotalMonthlyDue)}\n🟢 *TOTAL COLLECTED:* ${formatINR(grandTotalPaid)}\n\nThank you!`;
+            + `--- 📉 LOAN REPAYMENTS & INTEREST DUE ---\n${linesText}\n`
+            + `📌 *Loan + Interest Due:* ${formatINR(totalLoanPlusInt)} (Principal ${formatINR(totalPrincipal, 0)} + Interest ${formatINR(totalIntDue)})\n\n`
+            + `🔴 *MONTHLY DUES (Savings + Interest):* ${formatINR(grandTotalMonthlyDue)}\n`
+            + `🏛️ *TOTAL GROUP DEBT DUE:* ${formatINR(grandTotalDebtOwed)}\n`
+            + `🟢 *TOTAL COLLECTED THIS MONTH:* ${formatINR(grandTotalPaid)}\n\nThank you!`;
         }
         window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
       };
@@ -4074,7 +4306,7 @@
 
               {isAdmin ? (
                 <div className="flex items-center space-x-1 sm:space-x-1.5 bg-emerald-500/20 border border-emerald-500/30 text-emerald-400 px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-lg sm:rounded-xl text-[11px] sm:text-xs font-bold">
-                  <span>⚡ CHINTU</span>
+                  <span>⚡ CHINTU{fbAuthUser ? ' 🔐' : ''}</span>
                   <button onClick={handleChangePin} className="text-[9px] sm:text-[10px] underline ml-1 hover:text-white" title="Change Admin PIN">Pin</button>
                   <button onClick={handleLogoutAdmin} className="ml-1 text-slate-400 hover:text-rose-400" title="Lock Admin Mode">🔒</button>
                 </div>
@@ -4103,8 +4335,9 @@
                 className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold transition-all ${
                   isFirebaseConnected ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-amber-500/20 text-amber-400 border-amber-500/30'
                 }`}
+                title={lastCloudSyncTime ? `Last synced at ${lastCloudSyncTime}` : 'Configure Firebase Cloud Sync'}
               >
-                {isFirebaseConnected ? '🟢 Cloud Live' : '⚡ Cloud Sync'}
+                {isFirebaseConnected ? `🟢 Cloud Live${lastCloudSyncTime ? ` · ${lastCloudSyncTime}` : ''}` : '⚡ Cloud Sync'}
               </button>
 
               <button
@@ -4311,7 +4544,7 @@
                             type="number"
                             disabled={!isAdmin}
                             value={membershipFeeDefault}
-                            onChange={(e) => setMembershipFeeDefault(Number(e.target.value) || 0)}
+                            onChange={(e) => updateSettingAndSync('membershipFeeDefault', e.target.value)}
                             className="w-full bg-transparent font-bold text-teal-400 font-mono focus:outline-none"
                           />
                         </div>
@@ -4322,7 +4555,7 @@
                               type="number"
                               disabled={!isAdmin}
                               value={sponsorMonthsDefault}
-                              onChange={(e) => setSponsorMonthsDefault(Number(e.target.value) || 0)}
+                              onChange={(e) => updateSettingAndSync('sponsorMonthsDefault', e.target.value)}
                               className="w-12 bg-transparent font-bold text-amber-400 font-mono focus:outline-none"
                             />
                             <span className="text-sub text-[10px]">months</span>
@@ -4365,19 +4598,51 @@
                     </div>
                   </div>
 
-                  {/* OPTIONAL BANK CASH FORMULA CHECK */}
+                  {cloudError && (
+                    <div className="glass-card p-3 sm:p-4 border border-rose-500/40 bg-rose-500/10 text-rose-300 text-xs flex justify-between items-center gap-2">
+                      <span>⚠️ <strong>Firebase Cloud Warning:</strong> {cloudError}</span>
+                      <button onClick={() => setIsFirebaseModalOpen(true)} className="px-2.5 py-1 bg-rose-500/30 rounded-lg font-bold">Check Cloud</button>
+                    </div>
+                  )}
+
+                  {/* OPTIONAL BANK CASH FORMULA & RECONCILIATION CHECK */}
                   {showCashFormula && (
-                    <div className="glass-card p-3.5 sm:p-4 border border-blue-500/20 flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs">
-                      <span className="font-bold text-blue-400">🧮 Cash Formula ({dash.month}):</span>
-                      <span className="font-mono text-sub">
-                        Savings <strong className="text-emerald-400">{formatINR(dash.cumSavings)}</strong>
-                        {' + '}Repaid <strong className="text-heading">{formatINR(dash.cumPrincipalRepaid, 0)}</strong>
-                        {' + '}Interest/Fees <strong className="text-purple-400">{formatINR(dash.cumInterest + dash.cumPenalty + dash.cumMembershipFees, 0)}</strong>
-                        {' − '}Loans <strong className="text-amber-400">{formatINR(dash.cumLoans, 0)}</strong>
-                        {' − '}Expenses <strong className="text-rose-400">{formatINR(dash.cumExpenses, 0)}</strong>
-                        {' = '}
-                        <strong className="text-blue-400 text-sm">{formatINR(dash.cumBankBalance)}</strong>
-                      </span>
+                    <div className="glass-card p-3.5 sm:p-4 border border-blue-500/20 space-y-2.5 text-[11px] sm:text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-blue-400">🧮 Cash Formula ({dash.month}):</span>
+                        <span className="font-mono text-sub">
+                          Savings <strong className="text-emerald-400">{formatINR(dash.cumSavings)}</strong>
+                          {' + '}Repaid <strong className="text-heading">{formatINR(dash.cumPrincipalRepaid, 0)}</strong>
+                          {' + '}Interest/Fees <strong className="text-purple-400">{formatINR(dash.cumInterest + dash.cumPenalty + dash.cumMembershipFees, 0)}</strong>
+                          {' − '}Loans <strong className="text-amber-400">{formatINR(dash.cumLoans, 0)}</strong>
+                          {' − '}Expenses <strong className="text-rose-400">{formatINR(dash.cumExpenses, 0)}</strong>
+                          {' = '}
+                          <strong className="text-blue-400 text-sm">{formatINR(dash.cumBankBalance)}</strong>
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-500/20">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sub font-semibold">Compare with Actual Bank Balance (₹):</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            placeholder="e.g. 48175"
+                            value={actualBankInput}
+                            onChange={(e) => setActualBankInput(e.target.value)}
+                            className="w-28 bg-custom-input border rounded-lg px-2 py-1 font-mono font-bold text-heading"
+                          />
+                        </div>
+                        {actualBankInput !== '' && (() => {
+                          const diff = roundMoney(Number(actualBankInput) - dash.cumBankBalance);
+                          return (
+                            <span className={`font-mono font-bold ${diff === 0 ? 'text-emerald-400' : 'text-amber-400'}`}>
+                              {diff === 0
+                                ? '✅ Exact Match!'
+                                : `Difference (Actual − App): ${diff > 0 ? '+' : ''}${formatINR(diff)}`}
+                            </span>
+                          );
+                        })()}
+                      </div>
                     </div>
                   )}
 
@@ -4500,7 +4765,7 @@
                           type="number"
                           disabled={!isAdmin}
                           value={defaultQuota}
-                          onChange={(e) => setDefaultQuota(Number(e.target.value) || 0)}
+                          onChange={(e) => updateSettingAndSync('defaultQuota', e.target.value)}
                           className="w-16 bg-transparent font-bold text-heading focus:outline-none"
                         />
                       </div>
@@ -4511,7 +4776,7 @@
                           step="0.1"
                           disabled={!isAdmin}
                           value={interestRate}
-                          onChange={(e) => setInterestRate(Number(e.target.value) || 0)}
+                          onChange={(e) => updateSettingAndSync('interestRate', e.target.value)}
                           className="w-12 bg-transparent font-bold text-heading focus:outline-none"
                         />
                         <span className="text-sub">%</span>
@@ -4590,7 +4855,14 @@
                                 {item.loanPrincipalDue > 0 ? formatINR(item.loanPrincipalDue, 0) : '-'}
                               </td>
                               <td className="py-3 px-3 text-right font-mono font-bold text-purple-300">
-                                {item.monthlyInterestDue > 0 ? formatINR(item.monthlyInterestDue) : (item.hasPaidInterest ? 'Paid ✅' : '-')}
+                                {item.monthlyInterestDue > 0 ? (
+                                  <div>
+                                    {formatINR(item.monthlyInterestDue)}
+                                    {item.priorInterestOverdue > 0 && (
+                                      <div className="text-[9px] text-rose-400 font-semibold">incl. {formatINR(item.priorInterestOverdue)} overdue</div>
+                                    )}
+                                  </div>
+                                ) : (item.hasPaidInterest ? 'Paid ✅' : '-')}
                               </td>
                               <td className="py-3 px-3 text-right font-mono font-extrabold text-amber-500">
                                 {item.monthlyDue > 0 ? formatINR(item.monthlyDue) : 'Cleared ✅'}
@@ -4772,6 +5044,7 @@
                         <div className="text-lg font-extrabold text-purple-400 font-mono">{formatINR(grandTotalDebtOwed)}</div>
                       </div>
                       <button onClick={handleSendMasterWhatsApp} className="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl no-print">📲 WA Master Report</button>
+                      <button onClick={handleSendLoanRepaymentsWhatsApp} className="px-3 py-2 bg-teal-600 hover:bg-teal-500 text-white font-bold text-xs rounded-xl no-print">📉 WA Loan Dues List</button>
                       <button onClick={() => handleDownloadCardImage('all-pending-summary-card', `PRE_FINANCE_COLLECTIONS_${selectedMonth}`)} className="px-3 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-xl no-print">📷 Image</button>
                       <button onClick={() => window.print()} className="px-3 py-2 bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs rounded-xl no-print">🖨️ Print</button>
                     </div>
@@ -4807,14 +5080,24 @@
                               </td>
                               <td className="py-3 px-4 text-right font-mono font-bold text-amber-500">{item.savingsDue > 0 ? formatINR(item.savingsDue, 0) : '-'}</td>
                               <td className="py-3 px-4 text-right font-mono font-bold text-purple-400">{item.loanPrincipalDue > 0 ? formatINR(item.loanPrincipalDue, 0) : '-'}</td>
-                              <td className="py-3 px-4 text-right font-mono font-bold text-purple-300">{item.monthlyInterestDue > 0 ? formatINR(item.monthlyInterestDue) : '-'}</td>
+                              <td className="py-3 px-4 text-right font-mono font-bold text-purple-300">
+                                {item.monthlyInterestDue > 0 ? (
+                                  <div>
+                                    {formatINR(item.monthlyInterestDue)}
+                                    {item.priorInterestOverdue > 0 && (
+                                      <div className="text-[9px] text-rose-400 font-semibold">+{formatINR(item.priorInterestOverdue)} prev</div>
+                                    )}
+                                  </div>
+                                ) : '-'}
+                              </td>
                               <td className="py-3 px-4 text-right font-mono font-bold text-rose-400">{item.penaltyDue > 0 ? formatINR(item.penaltyDue, 0) : '-'}</td>
                               <td className="py-3 px-4 text-right font-mono font-extrabold text-amber-500">{formatINR(item.monthlyDue)}</td>
                               <td className="py-3 px-4 text-right font-mono font-extrabold text-purple-400">{formatINR(item.totalDebtOwed)}</td>
                               <td className="py-3 px-4 text-center no-print">
                                 <button
-                                  onClick={() => window.open(`https://wa.me/?text=${encodeURIComponent(getIndividualWAReminder(item))}`, '_blank')}
+                                  onClick={() => window.open(buildWhatsAppUrl(item.member.phone, getIndividualWAReminder(item)), '_blank')}
                                   className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg text-[11px]"
+                                  title={isPlaceholderPhone(item.member.phone) ? 'Opens WhatsApp (save real phone in Members Directory for 1-click chat)' : `Message ${item.member.phone} directly`}
                                 >
                                   💬 Reminder
                                 </button>
@@ -4853,7 +5136,7 @@
                                 <button
                                   onClick={() => {
                                     const text = `*PRE FINANCE RECEIPT 🧾*\nHello *${item.member.name}*,\nPaid for *${selectedMonth}*: ${formatINR(item.totalPaidThisMonth)}\nThank you!`;
-                                    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
+                                    window.open(buildWhatsAppUrl(item.member.phone, text), '_blank');
                                   }}
                                   className="px-2.5 py-1 bg-slate-700 hover:bg-slate-600 text-emerald-400 font-bold rounded-lg text-[11px]"
                                 >
@@ -5038,13 +5321,31 @@
                                 <button onClick={() => handleDeleteMember(m.id)} className="p-1 text-rose-500 text-xs">🗑️</button>
                               </div>
                             </div>
-                            <p className="text-xs text-sub font-mono">ID: {m.id} • {m.phone} • Joined: {m.joinDate}</p>
+                            <p className="text-xs text-sub font-mono">
+                              ID: {m.id} • {m.phone} • Joined: {m.joinDate}
+                              {isPlaceholderPhone(m.phone) && <span className="text-amber-400 ml-1" title="Edit member to add real phone for 1-click WhatsApp">(Add real phone)</span>}
+                            </p>
                             {(() => {
                               const sp = getSponsorStatus(m);
-                              if (!sp.hasSponsor) return null;
+                              const backing = selectedMetrics.guarantorExposureMap[m.name] || [];
+                              const sponsoring = selectedMetrics.sponsoredMembersMap[m.name] || [];
                               return (
-                                <div className={`text-[11px] px-2.5 py-1 rounded-lg border font-semibold ${sp.isActive ? 'bg-teal-500/10 border-teal-500/30 text-teal-400' : 'bg-custom-input border-slate-500/20 text-sub'}`}>
-                                  🤝 Sponsored by <strong>{sp.sponsor}</strong> ({sp.sponsorMonths}m • {sp.isActive ? `${sp.monthsRemaining}m left until ${sp.untilDate}` : `Completed ${sp.untilDate}`})
+                                <div className="space-y-1">
+                                  {sp.hasSponsor && (
+                                    <div className={`text-[11px] px-2.5 py-1 rounded-lg border font-semibold ${sp.isActive ? 'bg-teal-500/10 border-teal-500/30 text-teal-400' : 'bg-custom-input border-slate-500/20 text-sub'}`}>
+                                      🤝 Sponsored by <strong>{sp.sponsor}</strong> ({sp.sponsorMonths}m • {sp.isActive ? `${sp.monthsRemaining}m left until ${sp.untilDate}` : `Completed ${sp.untilDate}`})
+                                    </div>
+                                  )}
+                                  {backing.length > 0 && (
+                                    <div className="text-[11px] px-2.5 py-1 rounded-lg border border-purple-500/30 bg-purple-500/10 text-purple-300 font-semibold">
+                                      🛡️ Guarantor for: {backing.map(b => `${b.borrower} (${formatINR(b.balance, 0)})`).join(', ')}
+                                    </div>
+                                  )}
+                                  {sponsoring.length > 0 && (
+                                    <div className="text-[11px] px-2.5 py-1 rounded-lg border border-teal-500/30 bg-teal-500/10 text-teal-300 font-semibold">
+                                      ⚠️ Responsible for: {sponsoring.map(s => `${s.name} (${s.monthsRemaining}m left)`).join(', ')}
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })()}
@@ -5135,23 +5436,33 @@
                       <h2 className="text-lg sm:text-2xl font-bold text-heading font-outfit">Debtors &amp; Interest ({selectedMonth})</h2>
                       <p className="text-xs text-sub">Active borrowers as of {selectedMonth} • Total Outstanding: <strong className="text-amber-500">{formatINR(selectedMetrics.cumActiveLoans, 0)}</strong></p>
                     </div>
-                    <div className="flex items-center space-x-2">
-                      <span className="text-xs text-sub">Interest Rate:</span>
-                      <input
-                        type="number"
-                        step="0.1"
-                        disabled={!isAdmin}
-                        value={interestRate}
-                        onChange={(e) => setInterestRate(Number(e.target.value) || 0)}
-                        className="w-16 bg-custom-input border rounded-lg px-2 py-1 text-xs font-bold"
-                      />
-                      <span className="text-xs text-sub">% / mo</span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        onClick={handleSendLoanRepaymentsWhatsApp}
+                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-md"
+                      >
+                        📲 WA Loan Repayment List
+                      </button>
+                      <div className="flex items-center space-x-2">
+                        <span className="text-xs text-sub">Interest Rate:</span>
+                        <input
+                          type="number"
+                          step="0.1"
+                          disabled={!isAdmin}
+                          value={interestRate}
+                          onChange={(e) => updateSettingAndSync('interestRate', e.target.value)}
+                          className="w-16 bg-custom-input border rounded-lg px-2 py-1 text-xs font-bold"
+                        />
+                        <span className="text-xs text-sub">% / mo</span>
+                      </div>
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                     {selectedMetrics.debtorsList.map(d => {
                       const nextMonthInt = roundMoney(d.balance * (interestRate / 100));
+                      const memberObj = members.find(m => m.name === d.name);
+                      const sp = getSponsorStatus(memberObj);
                       return (
                         <div key={d.name} className="glass-card p-5 space-y-4 border border-amber-500/30">
                           <div>
@@ -5160,6 +5471,9 @@
                             <p className="text-xs text-sub">Monthly Interest ({interestRate}%): <strong className="text-purple-400 font-mono">{formatINR(nextMonthInt)}</strong></p>
                             {d.guarantors && d.guarantors.length > 0 && (
                               <p className="text-xs text-sub pt-1">Guarantors: <strong className="text-heading">{d.guarantors.join(', ')}</strong></p>
+                            )}
+                            {sp.isActive && (
+                              <p className="text-xs text-teal-400 pt-0.5">Sponsor Responsible: <strong>{sp.sponsor}</strong> (until {sp.untilDate})</p>
                             )}
                           </div>
                           <div className="flex gap-2">
@@ -5178,7 +5492,7 @@
                             <button
                               onClick={() => {
                                 const msg = `Hello ${d.name}, reminder from PRE FINANCE.\nOutstanding Principal: ${formatINR(d.balance, 0)}\nMonthly Interest (${interestRate}%): ${formatINR(nextMonthInt)}\nPlease arrange payment. Thanks!`;
-                                window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
+                                window.open(buildWhatsAppUrl(memberObj?.phone, msg), '_blank');
                               }}
                               className="flex-1 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs rounded-xl"
                             >
@@ -5390,22 +5704,35 @@
             </div>
           )}
 
-          {/* ADMIN PIN MODAL */}
+          {/* ADMIN PIN & CLOUD AUTH MODAL */}
           {isPinModalOpen && (
             <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
               <div className="glass-card p-6 w-full max-w-sm bg-custom-nav space-y-4 border border-amber-500/30 shadow-2xl">
                 <div className="text-center space-y-1">
                   <span className="text-3xl">🔐</span>
                   <h3 className="text-lg font-bold text-heading font-outfit">CHINTU Admin Login</h3>
-                  <p className="text-xs text-sub">Enter Admin PIN to unlock Edit Access</p>
+                  <p className="text-xs text-sub">Enter Security PIN to unlock Edit Access</p>
                 </div>
                 <form onSubmit={(e) => { e.preventDefault(); handleLoginAdmin(e.target.pin.value); }} className="space-y-3">
                   <input name="pin" type="password" maxLength="6" required placeholder="Security PIN (Default: 1234)" className="w-full text-center tracking-widest text-lg font-bold bg-custom-input border rounded-xl p-3 text-heading" />
-                  <div className="flex space-x-2 pt-2">
+                  <div className="flex space-x-2">
                     <button type="button" onClick={() => setIsPinModalOpen(false)} className="flex-1 py-2 bg-custom-input border text-sub text-xs rounded-xl">Cancel</button>
-                    <button type="submit" className="flex-1 py-2 bg-amber-500 text-slate-950 font-bold text-xs rounded-xl">Unlock</button>
+                    <button type="submit" className="flex-1 py-2 bg-amber-500 text-slate-950 font-bold text-xs rounded-xl">Unlock with PIN</button>
                   </div>
                 </form>
+                <div className="border-t border-slate-700 pt-3">
+                  <p className="text-[11px] font-bold text-emerald-400 mb-2">🛡️ Or Sign In with Firebase Admin Email (Optional)</p>
+                  <form onSubmit={(e) => {
+                    e.preventDefault();
+                    handleLoginFirebaseAdmin(e.target.fbEmail.value, e.target.fbPass.value);
+                  }} className="space-y-2 text-xs">
+                    <input name="fbEmail" type="email" required placeholder="Admin Email (in Firebase Auth)" className="w-full bg-custom-input border rounded-lg p-2 text-heading" />
+                    <input name="fbPass" type="password" required placeholder="Password" className="w-full bg-custom-input border rounded-lg p-2 text-heading" />
+                    <button type="submit" className="w-full py-2 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 border border-emerald-500/30 font-bold rounded-lg">
+                      Sign In &amp; Unlock Cloud Writes
+                    </button>
+                  </form>
+                </div>
               </div>
             </div>
           )}
@@ -5598,7 +5925,7 @@
                     }
                   }
 
-                  handleSaveOrUpdateTx({
+                  const saved = handleSaveOrUpdateTx({
                     id: editingTx ? editingTx.id : `TX-${Math.floor(1000 + Math.random() * 9000)}`,
                     date: fd.get('date'),
                     month: fd.get('month'),
@@ -5611,8 +5938,10 @@
                     notes,
                     guarantors
                   });
-                  setIsTxModalOpen(false);
-                  setEditingTx(null);
+                  if (saved) {
+                    setIsTxModalOpen(false);
+                    setEditingTx(null);
+                  }
                 }} className="space-y-3 text-xs">
                   <div className="grid grid-cols-2 gap-2">
                     <div>
@@ -5650,20 +5979,26 @@
                   )}
 
                   {newTxType === 'Loan' && (
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="block text-sub mb-1">Guarantor 1</label>
-                        <select name="guarantor1" defaultValue={txModalDefaults.guarantor1} className="w-full bg-custom-input border rounded-lg p-2 font-semibold">
-                          <option value="">-- Select --</option>
-                          {members.map(m => <option key={m.id} value={m.name}>{m.name}</option>)}
-                        </select>
+                    <div className="space-y-2">
+                      <div className="p-2 bg-amber-500/10 border border-amber-500/30 rounded-lg text-[11px] flex justify-between items-center">
+                        <span className="text-sub">Available Bank Cash:</span>
+                        <strong className="text-blue-400 font-mono">{formatINR(allTimeMetrics.cumBankBalance)}</strong>
                       </div>
-                      <div>
-                        <label className="block text-sub mb-1">Guarantor 2</label>
-                        <select name="guarantor2" defaultValue={txModalDefaults.guarantor2} className="w-full bg-custom-input border rounded-lg p-2 font-semibold">
-                          <option value="">-- Select --</option>
-                          {members.map(m => <option key={m.id} value={m.name}>{m.name}</option>)}
-                        </select>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-sub mb-1">Guarantor 1</label>
+                          <select name="guarantor1" defaultValue={txModalDefaults.guarantor1} className="w-full bg-custom-input border rounded-lg p-2 font-semibold">
+                            <option value="">-- Select --</option>
+                            {members.map(m => <option key={m.id} value={m.name}>{m.name}</option>)}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-sub mb-1">Guarantor 2</label>
+                          <select name="guarantor2" defaultValue={txModalDefaults.guarantor2} className="w-full bg-custom-input border rounded-lg p-2 font-semibold">
+                            <option value="">-- Select --</option>
+                            {members.map(m => <option key={m.id} value={m.name}>{m.name}</option>)}
+                          </select>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -5796,9 +6131,14 @@
                   <button onClick={() => setIsFirebaseModalOpen(false)} className="text-xl text-sub hover:text-heading">&times;</button>
                 </div>
                 <p className="text-xs text-sub">
-                  Status: <strong className={isFirebaseConnected ? 'text-emerald-400' : 'text-amber-400'}>{isFirebaseConnected ? '🟢 Connected & Live' : '⚪ Not Connected'}</strong>
+                  Status: <strong className={isFirebaseConnected ? 'text-emerald-400' : 'text-amber-400'}>{isFirebaseConnected ? `🟢 Connected & Live${lastCloudSyncTime ? ` (Synced ${lastCloudSyncTime})` : ''}` : '⚪ Not Connected'}</strong>
+                  {fbAuthUser && <span className="block text-emerald-400 mt-0.5">🔐 Signed in as: {fbAuthUser.email}</span>}
                   <br />Paste your Firebase Config JSON (or JS snippet from Firebase Console) below:
                 </p>
+                <div className="p-2.5 bg-custom-input border border-slate-500/20 rounded-xl text-[10px] space-y-1">
+                  <div className="font-bold text-teal-400">🛡️ Optional Protected Rules (with Firebase Email/Password Auth):</div>
+                  <pre className="font-mono text-sub overflow-x-auto">{`{\n  "rules": {\n    "pre_finance_shared_data": {\n      ".read": true,\n      ".write": "auth != null",\n      "pendingRequests": { ".write": true }\n    }\n  }\n}`}</pre>
+                </div>
                 <form onSubmit={(e) => {
                   e.preventDefault();
                   try {
