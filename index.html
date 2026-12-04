@@ -2458,6 +2458,15 @@
     const INITIAL_DEFAULT_QUOTA = 500;
     const INITIAL_SPONSOR_MONTHS = 6;
     const INITIAL_MEMBERSHIP_FEE = 500;
+    const INITIAL_FIREBASE_CONFIG = {
+      "apiKey": "AIzaSyD4SRthbdvLIEkJMUA7s56wWPlqKywMTaM",
+      "authDomain": "pre-finance-private-limited.firebaseapp.com",
+      "databaseURL": "https://pre-finance-private-limited-default-rtdb.asia-southeast1.firebasedatabase.app",
+      "projectId": "pre-finance-private-limited",
+      "storageBucket": "pre-finance-private-limited.firebasestorage.app",
+      "messagingSenderId": "670466784350",
+      "appId": "1:670466784350:web:9e321ec6c12231908808cf"
+    };
     /*__INITIAL_SETTINGS_END__*/
 
     // --- CHRONOLOGY & FORMATTING UTILS ---
@@ -2922,27 +2931,52 @@
         }
       }, [monthsList]);
 
-      // Firebase Setup
+      // Firebase Setup (uses embedded INITIAL_FIREBASE_CONFIG or saved localStorage config)
       useEffect(() => {
         const fbConfigSaved = localStorage.getItem('pre_fin_fb_config');
-        if (fbConfigSaved && window.firebase) {
+        let parsedSaved = null;
+        try { parsedSaved = fbConfigSaved ? JSON.parse(fbConfigSaved) : null; } catch (e) {}
+        const config = (parsedSaved && parsedSaved.databaseURL) ? parsedSaved : INITIAL_FIREBASE_CONFIG;
+        if (config && config.databaseURL && window.firebase) {
           try {
-            const config = JSON.parse(fbConfigSaved);
             if (!window.firebase.apps.length) window.firebase.initializeApp(config);
             const db = window.firebase.database();
             const ref = db.ref('pre_finance_shared_data');
             firebaseDbRef.current = ref;
             setIsFirebaseConnected(true);
 
+            const toArr = (v) => Array.isArray(v) ? v : (v && typeof v === 'object' ? Object.values(v) : []);
+
             ref.on('value', (snapshot) => {
               const val = snapshot.val();
-              if (val) {
-                const norm = normalizeAppData(val.members || members, val.transactions || transactions, val.monthsList || monthsList);
+              if (val && val.transactions) {
+                const norm = normalizeAppData(
+                  toArr(val.members).length ? toArr(val.members) : members,
+                  toArr(val.transactions),
+                  toArr(val.monthsList)
+                );
                 setMembers(norm.members);
                 setTransactions(norm.transactions);
                 setMonthsList(norm.monthsList);
-                if (val.pendingRequests) setPendingRequests(val.pendingRequests);
-                if (val.auditLogs) setAuditLogs(val.auditLogs);
+                if (val.pendingRequests) setPendingRequests(toArr(val.pendingRequests));
+                if (val.auditLogs) setAuditLogs(toArr(val.auditLogs));
+                if (val.settings) {
+                  if (val.settings.interestRate !== undefined) setInterestRate(Number(val.settings.interestRate));
+                  if (val.settings.defaultQuota !== undefined) setDefaultQuota(Number(val.settings.defaultQuota));
+                  if (val.settings.sponsorMonthsDefault !== undefined) setSponsorMonthsDefault(Number(val.settings.sponsorMonthsDefault));
+                  if (val.settings.membershipFeeDefault !== undefined) setMembershipFeeDefault(Number(val.settings.membershipFeeDefault));
+                }
+              } else if (!val) {
+                // Seed brand-new empty Firebase database with verified local data
+                ref.set({
+                  members,
+                  transactions,
+                  monthsList,
+                  pendingRequests,
+                  auditLogs,
+                  settings: { interestRate, defaultQuota, sponsorMonthsDefault, membershipFeeDefault },
+                  lastUpdated: new Date().toISOString()
+                });
               }
             });
           } catch (e) {
@@ -2956,12 +2990,16 @@
         localStorage.setItem('pre_fin_requests', JSON.stringify(dataToSync.pendingRequests || pendingRequests));
         if (firebaseDbRef.current) {
           try {
+            const latestLogs = (() => {
+              try { return JSON.parse(localStorage.getItem('pre_fin_audit_logs') || '[]'); } catch (e) { return auditLogs; }
+            })();
             firebaseDbRef.current.set({
               members: dataToSync.members || members,
               transactions: dataToSync.transactions || transactions,
               monthsList: dataToSync.monthsList || monthsList,
               pendingRequests: dataToSync.pendingRequests || pendingRequests,
-              auditLogs: dataToSync.auditLogs || auditLogs,
+              auditLogs: dataToSync.auditLogs || (latestLogs.length ? latestLogs : auditLogs),
+              settings: dataToSync.settings || { interestRate, defaultQuota, sponsorMonthsDefault, membershipFeeDefault },
               lastUpdated: new Date().toISOString()
             });
           } catch (e) {}
@@ -3576,7 +3614,7 @@
             .replace(/\/\*__INITIAL_SNAPSHOTS_START__\*\/[\s\S]*?\/\*__INITIAL_SNAPSHOTS_END__\*\//,
               `/*__INITIAL_SNAPSHOTS_START__*/\n    const INITIAL_SNAPSHOTS = ${JSON.stringify(snapshots, null, 2)};\n    /*__INITIAL_SNAPSHOTS_END__*/`)
             .replace(/\/\*__INITIAL_SETTINGS_START__\*\/[\s\S]*?\/\*__INITIAL_SETTINGS_END__\*\//,
-              `/*__INITIAL_SETTINGS_START__*/\n    const INITIAL_WA_LANG = '${waLanguage}';\n    const INITIAL_INTEREST_RATE = ${interestRate};\n    const INITIAL_DEFAULT_QUOTA = ${defaultQuota};\n    const INITIAL_SPONSOR_MONTHS = ${sponsorMonthsDefault};\n    const INITIAL_MEMBERSHIP_FEE = ${membershipFeeDefault};\n    /*__INITIAL_SETTINGS_END__*/`);
+              `/*__INITIAL_SETTINGS_START__*/\n    const INITIAL_WA_LANG = '${waLanguage}';\n    const INITIAL_INTEREST_RATE = ${interestRate};\n    const INITIAL_DEFAULT_QUOTA = ${defaultQuota};\n    const INITIAL_SPONSOR_MONTHS = ${sponsorMonthsDefault};\n    const INITIAL_MEMBERSHIP_FEE = ${membershipFeeDefault};\n    const INITIAL_FIREBASE_CONFIG = ${JSON.stringify(localStorage.getItem('pre_fin_fb_config') ? JSON.parse(localStorage.getItem('pre_fin_fb_config')) : INITIAL_FIREBASE_CONFIG)};\n    /*__INITIAL_SETTINGS_END__*/`);
 
           const oldScriptContent = scriptElement.innerHTML;
           scriptElement.innerHTML = scriptContent;
@@ -3754,6 +3792,7 @@
           setMonthsList(norm.monthsList);
           setIsSnapshotModalOpen(false);
           logAdminAction('Restore Snapshot', `Restored database state to snapshot ${dateKey}`);
+          syncToCloud({ members: norm.members, transactions: norm.transactions, monthsList: norm.monthsList });
           alert(`Restored system state to ${dateKey}!`);
         }
       };
@@ -3770,6 +3809,18 @@
           setInterestRate(INITIAL_INTEREST_RATE);
           setDefaultQuota(INITIAL_DEFAULT_QUOTA);
           logAdminAction('Reset Database', 'Reset database to clean baseline state');
+          syncToCloud({
+            members: norm.members,
+            transactions: norm.transactions,
+            monthsList: norm.monthsList,
+            pendingRequests: INITIAL_REQUESTS,
+            settings: {
+              interestRate: INITIAL_INTEREST_RATE,
+              defaultQuota: INITIAL_DEFAULT_QUOTA,
+              sponsorMonthsDefault: INITIAL_SPONSOR_MONTHS,
+              membershipFeeDefault: INITIAL_MEMBERSHIP_FEE
+            }
+          });
         }
       };
 
@@ -5744,21 +5795,60 @@
                   <h3 className="text-lg font-bold text-heading font-outfit">⚡ Firebase Cloud Sync</h3>
                   <button onClick={() => setIsFirebaseModalOpen(false)} className="text-xl text-sub hover:text-heading">&times;</button>
                 </div>
+                <p className="text-xs text-sub">
+                  Status: <strong className={isFirebaseConnected ? 'text-emerald-400' : 'text-amber-400'}>{isFirebaseConnected ? '🟢 Connected & Live' : '⚪ Not Connected'}</strong>
+                  <br />Paste your Firebase Config JSON (or JS snippet from Firebase Console) below:
+                </p>
                 <form onSubmit={(e) => {
                   e.preventDefault();
                   try {
-                    const parsed = JSON.parse(e.target.fbjson.value.trim());
+                    let raw = e.target.fbjson.value.trim();
+                    const braceStart = raw.indexOf('{');
+                    const braceEnd = raw.lastIndexOf('}');
+                    if (braceStart !== -1 && braceEnd > braceStart) {
+                      raw = raw.slice(braceStart, braceEnd + 1);
+                    }
+                    // Allow JS object literal (unquoted keys / single quotes) as well as strict JSON
+                    const normalizedJson = raw
+                      .replace(/([{,]\s*)(['"])?([a-zA-Z0-9_]+)(['"])?\s*:/g, '$1"$3":')
+                      .replace(/:\s*'([^']*)'/g, ': "$1"')
+                      .replace(/,\s*}/g, '}');
+                    const parsed = JSON.parse(normalizedJson);
+                    if (!parsed.databaseURL) {
+                      alert('Missing "databaseURL" in Firebase config! Make sure Realtime Database is created first.');
+                      return;
+                    }
                     localStorage.setItem('pre_fin_fb_config', JSON.stringify(parsed));
-                    alert('Firebase Config Saved! Reloading...');
+                    alert('Firebase Config Saved! Reloading to connect...');
                     window.location.reload();
                   } catch (err) {
-                    alert('Invalid JSON!');
+                    alert('Could not parse Firebase config. Please copy the {...} config from Firebase Project Settings.');
                   }
                 }} className="space-y-3 text-xs">
-                  <textarea name="fbjson" rows="5" required placeholder='{"apiKey": "...", "databaseURL": "..."}' className="w-full bg-custom-input border rounded-xl p-3 font-mono text-[11px]" />
+                  <textarea
+                    name="fbjson"
+                    rows="6"
+                    required
+                    defaultValue={localStorage.getItem('pre_fin_fb_config') || (INITIAL_FIREBASE_CONFIG ? JSON.stringify(INITIAL_FIREBASE_CONFIG, null, 2) : '')}
+                    placeholder={'{\n  "apiKey": "AIzaSy...",\n  "authDomain": "your-app.firebaseapp.com",\n  "databaseURL": "https://your-app-default-rtdb.firebaseio.com",\n  "projectId": "your-app"\n}'}
+                    className="w-full bg-custom-input border rounded-xl p-3 font-mono text-[11px]"
+                  />
+                  {isFirebaseConnected && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!checkAdminAccess()) return;
+                        syncToCloud();
+                        alert('Local data synced to Firebase Cloud!');
+                      }}
+                      className="w-full py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl"
+                    >
+                      📤 Push Current Data to Cloud Now
+                    </button>
+                  )}
                   <div className="flex space-x-2 pt-2">
                     <button type="button" onClick={() => setIsFirebaseModalOpen(false)} className="flex-1 py-2 bg-custom-input border text-sub text-xs rounded-xl">Cancel</button>
-                    <button type="submit" className="flex-1 py-2 bg-emerald-500 text-slate-950 font-bold text-xs rounded-xl">Connect</button>
+                    <button type="submit" className="flex-1 py-2 bg-emerald-500 text-slate-950 font-bold text-xs rounded-xl">Connect Cloud DB</button>
                   </div>
                 </form>
               </div>
