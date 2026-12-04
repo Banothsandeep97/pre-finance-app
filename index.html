@@ -3619,28 +3619,70 @@
       };
 
       const handleImportFile = (e) => {
-        if (!checkAdminAccess()) return;
         const file = e.target.files[0];
         if (!file) return;
+        if (!checkAdminAccess()) {
+          e.target.value = '';
+          return;
+        }
         const reader = new FileReader();
         reader.onload = (evt) => {
           try {
-            const content = evt.target.result;
-            if (content.trim().startsWith('{')) {
+            const content = String(evt.target.result || '').replace(/^\uFEFF/, '').trim();
+            if (!content) {
+              alert('The selected file is empty.');
+              return;
+            }
+
+            // 1. HTML Backup Restore (e.g. PRE_FINANCE_APP_BACKUP_*.html)
+            if (content.startsWith('<!DOCTYPE') || content.startsWith('<html') || content.includes('INITIAL_TRANSACTIONS')) {
+              const txMatch = content.match(/const INITIAL_TRANSACTIONS = (\[[\s\S]*?\]);/);
+              if (!txMatch) {
+                alert('Could not find PRE FINANCE transaction data inside this HTML file.');
+                return;
+              }
+              const parsedTxs = JSON.parse(txMatch[1]);
+              const memMatch = content.match(/const INITIAL_MEMBERS = (\[[\s\S]*?\]);/);
+              const moMatch = content.match(/const INITIAL_MONTHS = (\[[\s\S]*?\]);/);
+              const reqMatch = content.match(/const INITIAL_REQUESTS = (\[[\s\S]*?\]);/);
+              const parsedMembers = memMatch ? JSON.parse(memMatch[1]) : members;
+              const parsedMonths = moMatch ? JSON.parse(moMatch[1]) : monthsList;
+
+              const norm = normalizeAppData(parsedMembers, parsedTxs, parsedMonths);
+              setMembers(norm.members);
+              setTransactions(norm.transactions);
+              setMonthsList(norm.monthsList);
+              setSelectedMonth(norm.monthsList[0] || selectedMonth);
+              if (reqMatch) setPendingRequests(JSON.parse(reqMatch[1]));
+              logAdminAction('Restore HTML Backup', `Restored ${norm.transactions.length} records & ${norm.members.length} members from ${file.name}`);
+              syncToCloud({ members: norm.members, transactions: norm.transactions, monthsList: norm.monthsList });
+              alert(`HTML Backup restored: ${norm.members.length} members, ${norm.transactions.length} clean transactions!`);
+              return;
+            }
+
+            // 2. JSON Database Restore
+            if (content.startsWith('{')) {
               const dataObj = JSON.parse(content);
               const norm = normalizeAppData(dataObj.members || members, dataObj.transactions || transactions, dataObj.monthsList || monthsList);
               setMembers(norm.members);
               setTransactions(norm.transactions);
               setMonthsList(norm.monthsList);
+              setSelectedMonth(norm.monthsList[0] || selectedMonth);
               if (dataObj.pendingRequests) setPendingRequests(dataObj.pendingRequests);
               if (dataObj.interestRate) setInterestRate(Number(dataObj.interestRate));
               if (dataObj.defaultQuota) setDefaultQuota(Number(dataObj.defaultQuota));
+              logAdminAction('Restore JSON', `Restored ${norm.transactions.length} records from ${file.name}`);
+              syncToCloud({ members: norm.members, transactions: norm.transactions, monthsList: norm.monthsList });
               alert(`JSON Database restored (${norm.transactions.length} clean transactions)!`);
               return;
             }
 
+            // 3. CSV Restore (supports both 9-col legacy CSV and 10-col CSV with Category)
             const lines = content.split(/\r?\n/).filter(l => l.trim().length > 0);
-            if (lines.length < 2) return;
+            if (lines.length < 2) {
+              alert('CSV file has no transaction rows.');
+              return;
+            }
             const headerCols = parseCSVLine(lines[0]).map(h => h.toLowerCase());
             const hasCategoryCol = headerCols.includes('category');
 
@@ -3648,6 +3690,9 @@
             for (let i = 1; i < lines.length; i++) {
               const cols = parseCSVLine(lines[i]);
               if (cols.length >= 7 && cols[0]) {
+                const rawNotes = hasCategoryCol ? (cols[9] || '-') : (cols[8] || '-');
+                const gMatch = rawNotes.match(/Guarantors:\s*(.+)$/i);
+                const guarantors = gMatch ? gMatch[1].split(',').map(s => s.trim()).filter(Boolean) : [];
                 if (hasCategoryCol) {
                   importedTxs.push({
                     id: cols[0],
@@ -3659,7 +3704,8 @@
                     description: cols[6] || 'Savings',
                     amount: Number(cols[7]) || 0,
                     status: cols[8] || 'Cleared',
-                    notes: cols[9] || '-'
+                    notes: rawNotes,
+                    guarantors
                   });
                 } else {
                   importedTxs.push({
@@ -3672,7 +3718,8 @@
                     description: cols[5] || 'Savings',
                     amount: Number(cols[6]) || 0,
                     status: cols[7] || 'Cleared',
-                    notes: cols[8] || '-'
+                    notes: rawNotes,
+                    guarantors
                   });
                 }
               }
@@ -3682,11 +3729,15 @@
               setTransactions(norm.transactions);
               setMonthsList(norm.monthsList);
               setSelectedMonth(norm.monthsList[0] || selectedMonth);
-              logAdminAction('Import CSV', `Imported & normalized ${norm.transactions.length} transactions from CSV`);
+              logAdminAction('Import CSV', `Imported & normalized ${norm.transactions.length} transactions from ${file.name}`);
+              syncToCloud({ members: norm.members, transactions: norm.transactions, monthsList: norm.monthsList });
               alert(`Restored & normalized ${norm.transactions.length} clean transactions across ${norm.monthsList.length} months!`);
+            } else {
+              alert('No valid transaction rows found in this CSV file.');
             }
           } catch (err) {
-            alert('Error parsing import file.');
+            console.error(err);
+            alert('Error parsing import file: ' + (err.message || 'Unknown format'));
           }
         };
         reader.readAsText(file);
@@ -4108,8 +4159,14 @@
                   💾 Download App Backup (HTML)
                 </button>
                 <label className="w-full flex items-center justify-start px-3.5 py-2 bg-custom-input border text-sub hover:text-heading text-xs font-semibold rounded-xl cursor-pointer">
-                  📥 Restore CSV / JSON
-                  <input type="file" accept=".csv,.json,.txt" onChange={handleImportFile} className="hidden" />
+                  📥 Restore CSV / JSON / HTML
+                  <input
+                    type="file"
+                    accept=".csv,.json,.txt,.html,.htm"
+                    onClick={(e) => { if (!checkAdminAccess()) e.preventDefault(); }}
+                    onChange={handleImportFile}
+                    className="hidden"
+                  />
                 </label>
                 <button
                   onClick={() => setIsSnapshotModalOpen(true)}
